@@ -1,21 +1,34 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, unlinkSync, mkdirSync } from 'fs';
+import { existsSync, unlinkSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { CockpitMemory, makePartnerKey, extractKeywords, amountInRange, isRecent } from '../cockpit-memory.js';
+import {
+  CockpitMemory,
+  makePartnerKey,
+  extractKeywords,
+  amountInRange,
+  isRecent,
+  resolveMemoryStorePath,
+} from '../cockpit-memory.js';
 
 // Use a temp directory so we never touch production memory
 const TEST_DIR = join(tmpdir(), 'cockpit-mcp-test-' + process.pid);
 const TEST_STORE = join(TEST_DIR, 'memory.json');
+const LEGACY_STORE = join(TEST_DIR, 'legacy-memory.json');
+const MIGRATED_STORE = join(TEST_DIR, 'migrated', 'memory.json');
 
 beforeEach(() => {
   mkdirSync(TEST_DIR, { recursive: true });
   // Remove any leftover store from previous test
   if (existsSync(TEST_STORE)) unlinkSync(TEST_STORE);
+  if (existsSync(LEGACY_STORE)) unlinkSync(LEGACY_STORE);
+  if (existsSync(MIGRATED_STORE)) unlinkSync(MIGRATED_STORE);
 });
 
 afterEach(() => {
   if (existsSync(TEST_STORE)) unlinkSync(TEST_STORE);
+  if (existsSync(LEGACY_STORE)) unlinkSync(LEGACY_STORE);
+  if (existsSync(MIGRATED_STORE)) unlinkSync(MIGRATED_STORE);
 });
 
 describe('CockpitMemory', () => {
@@ -52,6 +65,8 @@ describe('CockpitMemory', () => {
       from_category_name_ja: '会議費',
       to_category_id: 'entertainment',
       to_category_name_ja: '交際費',
+      to_freee_account_code: 627,
+      to_tax_code: 2,
       reason: '接待目的のため交際費が正',
     });
     mem.save();
@@ -67,6 +82,8 @@ describe('CockpitMemory', () => {
     expect(recall.source).toBe('correction');
     expect(recall.confidence).toBe('high');
     expect(recall.correction?.to_category_id).toBe('entertainment');
+    expect(recall.correction?.to_freee_account_code).toBe(627);
+    expect(recall.correction?.to_tax_code).toBe(2);
   });
 
   it('should match patterns by partner key', () => {
@@ -127,6 +144,38 @@ describe('CockpitMemory', () => {
     expect(mem2.getPatternCount()).toBe(1);
     const recall = mem2.recallPattern(tx);
     expect(recall.found).toBe(true);
+  });
+
+  it('should not apply a company-scoped correction when company_id is missing or different', () => {
+    const mem = new CockpitMemory(TEST_STORE);
+    mem.rememberCorrection({
+      memo_pattern: 'スターバックス 渋谷店',
+      to_category_id: 'entertainment',
+      to_category_name_ja: '交際費',
+      reason: '顧客同席',
+      company_id: 100,
+    });
+
+    const base = { amount: 3000, memo: 'スターバックス 渋谷店', date: '2026-08-20' };
+    expect(mem.recallPattern(base).found).toBe(false);
+    expect(mem.recallPattern({ ...base, company_id: 200 }).found).toBe(false);
+    expect(mem.recallPattern({ ...base, company_id: 100 }).source).toBe('correction');
+  });
+
+  it('should copy legacy memory to a newly configured path without deleting the backup', () => {
+    const legacy = new CockpitMemory(LEGACY_STORE);
+    legacy.rememberCorrection({
+      memo_pattern: 'JR東日本',
+      to_category_id: 'travel',
+      to_category_name_ja: '旅費交通費',
+      reason: '既存記憶',
+    });
+    legacy.save();
+
+    const resolved = resolveMemoryStorePath(MIGRATED_STORE, LEGACY_STORE);
+    expect(resolved).toBe(MIGRATED_STORE);
+    expect(existsSync(LEGACY_STORE)).toBe(true);
+    expect(readFileSync(MIGRATED_STORE, 'utf8')).toBe(readFileSync(LEGACY_STORE, 'utf8'));
   });
 
   it('getStats should return correct aggregate counts', () => {

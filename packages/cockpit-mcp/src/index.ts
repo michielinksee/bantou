@@ -34,10 +34,14 @@ import { Transaction } from './classifier/types.js';
 import { importCsv } from './adapters/index.js';
 import { CsvSource, ColumnMapping } from './adapters/types.js';
 import { generateMonthlyReport } from './reports/monthly-report.js';
-import { CockpitMemory } from './memory/cockpit-memory.js';
+import {
+  CockpitMemory,
+  DEFAULT_STORE_PATH,
+  resolveMemoryStorePath,
+} from './memory/cockpit-memory.js';
 import { TaxRuleEngine } from './tax-rules/tax-rule-engine.js';
 
-const SERVER_VERSION = '0.1.0';
+const SERVER_VERSION = '0.2.3';
 
 // Lazy-init: load Stage 1 + Stage 2 at startup. Stage 2 optional (= requires ANTHROPIC_API_KEY).
 const keywordClassifier = new KeywordClassifier();
@@ -48,7 +52,10 @@ const claudeClassifier = claudeApiKey
 const classifier = new TwoStageClassifier(keywordClassifier, claudeClassifier);
 const exclusion = new ExclusionChecker();
 const confidenceRouter = new ConfidenceRouter();
-const memory = new CockpitMemory();
+const memory = new CockpitMemory(resolveMemoryStorePath(
+  process.env.COCKPIT_MEMORY_PATH,
+  process.env.COCKPIT_LEGACY_MEMORY_PATH || DEFAULT_STORE_PATH,
+));
 const taxRuleEngine = new TaxRuleEngine();
 
 let freeeConnector: FreeeConnector | null = null;
@@ -121,6 +128,8 @@ const TOOLS = [
         amount_column: { type: 'string', description: 'Column name for amount (generic CSV only)' },
         memo_column: { type: 'string', description: 'Column name for memo/description (generic CSV only)' },
         partner_column: { type: 'string', description: 'Column name for partner name (generic CSV only, optional)' },
+        company_id: { type: 'number', description: '顧問先ID。会社限定の修正を適用する場合は必須' },
+        include_csv_output: { type: 'boolean', default: true, description: 'Return the full classified CSV (set false for very large imports)' },
       },
       required: ['csv_content'],
     },
@@ -254,6 +263,8 @@ const TOOLS = [
         from_category_name_ja: { type: 'string', description: '誤分類だった勘定科目名（optional）' },
         to_category_id: { type: 'string', description: '正しい勘定科目ID' },
         to_category_name_ja: { type: 'string', description: '正しい勘定科目名' },
+        to_freee_account_code: { type: 'number', description: '正しいfreee勘定科目コード（省略時は辞書から補完）' },
+        to_tax_code: { type: 'number', description: '正しい税区分コード（省略時は辞書から補完）' },
         reason: { type: 'string', description: '修正理由（例: "1人利用・5,000円以下は会議費"）' },
         company_id: { type: 'number', description: '特定会社のみに適用（省略 = 全社共通）' },
       },
@@ -338,6 +349,7 @@ async function handleImportCsv(args: any): Promise<string> {
   const result = await importCsv(csvContent, classifier, exclusion, confidenceRouter, {
     source: args.source as CsvSource | undefined,
     mapping,
+    company_id: args.company_id,
     memory,
     taxRuleEngine,
   });
@@ -358,7 +370,12 @@ async function handleImportCsv(args: any): Promise<string> {
       date: ct.transaction.date,
       amount: ct.transaction.amount,
       memo: ct.transaction.memo,
+      category: ct.category_name_ja,
+      freee_account_code: ct.freee_account_code,
+      tax_code: ct.tax_code,
+      confidence: ct.confidence,
       flags: ct.routing_flags,
+      reasons: ct.routing_reasons,
     })),
     excluded_sample: result.excluded.slice(0, 10).map(ct => ({
       row: ct.row_number,
@@ -369,9 +386,12 @@ async function handleImportCsv(args: any): Promise<string> {
       row: ct.row_number,
       memo: ct.transaction.memo,
       category: ct.category_name_ja,
+      freee_account_code: ct.freee_account_code,
+      tax_code: ct.tax_code,
       confidence: ct.confidence,
     })),
     markdown_report: result.markdown_report,
+    csv_output: args.include_csv_output === false ? undefined : result.csv_output,
     csv_output_preview: result.csv_output?.split('\n').slice(0, 5).join('\n'),
   }, null, 2);
 }
@@ -459,6 +479,28 @@ async function handleGenerateMonthlyReport(args: any): Promise<string> {
 }
 
 function handleCorrectClassification(args: any): string {
+  const categories = keywordClassifier.getCategoriesMeta();
+  const categoryById = categories.find(c => c.id === args.to_category_id);
+  const categoryByName = categories.find(c => c.name_ja === args.to_category_name_ja);
+  if (!categoryById) {
+    throw new Error(`Unknown category id: ${args.to_category_id}`);
+  }
+  if (!categoryByName || categoryByName.id !== categoryById.id) {
+    throw new Error(
+      `Category mismatch: id "${args.to_category_id}" is ${categoryById.name_ja}, not "${args.to_category_name_ja}"`,
+    );
+  }
+  if (args.to_freee_account_code !== undefined
+    && args.to_freee_account_code !== categoryById.freee_account_code) {
+    throw new Error(
+      `freee account code mismatch for ${categoryById.name_ja}: expected ${categoryById.freee_account_code}`,
+    );
+  }
+  if (args.to_tax_code !== undefined && args.to_tax_code !== categoryById.default_tax_code) {
+    throw new Error(
+      `tax code mismatch for ${categoryById.name_ja}: expected ${categoryById.default_tax_code}`,
+    );
+  }
   const record = memory.rememberCorrection({
     memo_pattern: args.memo_pattern,
     partner_name: args.partner_name,
@@ -466,6 +508,8 @@ function handleCorrectClassification(args: any): string {
     from_category_name_ja: args.from_category_name_ja,
     to_category_id: args.to_category_id,
     to_category_name_ja: args.to_category_name_ja,
+    to_freee_account_code: categoryById.freee_account_code,
+    to_tax_code: categoryById.default_tax_code,
     reason: args.reason,
     company_id: args.company_id,
   });

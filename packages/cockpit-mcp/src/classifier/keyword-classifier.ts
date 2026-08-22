@@ -13,21 +13,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Transaction, ClassificationResult } from './types.js';
 import { normalizeMemo } from './normalize.js';
 import { findFirstMatchingKeyword } from './keyword-match.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { resolveDataDir } from '../data-dir.js';
 
 // Locate the data directory (= prefer env var, else relative to package)
 function defaultDataDir(): string {
-  const envDir = process.env.COCKPIT_DATA_DIR;
-  if (envDir) return envDir;
-  // In dev: src/classifier/ → ../../../data
-  // In prod (dist/): dist/classifier/ → ../../../data
-  return path.resolve(__dirname, '../../../../data');
+  return resolveDataDir(import.meta.url);
 }
 
 interface KeywordCategory {

@@ -14,7 +14,7 @@
 // Thread safety: Node.js single-threaded + sequential deal processing = safe.
 // Save strategy: caller invokes save() after each company batch.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { normalizeMemo } from '../classifier/normalize.js';
@@ -34,7 +34,7 @@ import {
 // ============================================================
 
 const DEFAULT_STORE_DIR = join(homedir(), '.cockpit-mcp');
-const DEFAULT_STORE_PATH = join(DEFAULT_STORE_DIR, 'memory.json');
+export const DEFAULT_STORE_PATH = join(DEFAULT_STORE_DIR, 'memory.json');
 const STORE_VERSION = '1.0.0';
 
 /** Practitioner rule: patterns older than 3 months are stale */
@@ -45,6 +45,23 @@ const AMOUNT_TOLERANCE = 0.05;
 
 /** Minimum keyword overlap for memo-based matching */
 const MIN_KEYWORD_OVERLAP = 2;
+
+/**
+ * Honor an explicit memory path without abandoning an existing default store.
+ * Migration is copy-only so the legacy file remains a recoverable backup.
+ */
+export function resolveMemoryStorePath(
+  configuredPath?: string,
+  legacyPath: string = DEFAULT_STORE_PATH,
+): string {
+  if (!configuredPath || configuredPath === legacyPath) return legacyPath;
+  if (existsSync(configuredPath) || !existsSync(legacyPath)) return configuredPath;
+
+  mkdirSync(dirname(configuredPath), { recursive: true });
+  copyFileSync(legacyPath, configuredPath);
+  console.error(`[cockpit-memory] Migrated existing memory to ${configuredPath}; legacy backup kept at ${legacyPath}`);
+  return configuredPath;
+}
 
 // ============================================================
 // CockpitMemory
@@ -320,7 +337,7 @@ export class CockpitMemory {
       if (!corr.active) continue;
 
       // Company filter: correction applies if company_id matches or is null (= global)
-      if (corr.company_id && companyId && corr.company_id !== companyId) continue;
+      if (corr.company_id !== undefined && corr.company_id !== companyId) continue;
 
       // Match by partner_key OR memo_pattern.
       // Corrections are the caveat layer — must match broadly to prevent repeat errors.
@@ -394,8 +411,7 @@ export class CockpitMemory {
       // company doesn't match, skip it (correction for different company)
       if (p.confidence_source === 'correction'
         && p.company_ids.length > 0
-        && companyId
-        && !p.company_ids.includes(companyId)) {
+        && (!companyId || !p.company_ids.includes(companyId))) {
         continue;
       }
 

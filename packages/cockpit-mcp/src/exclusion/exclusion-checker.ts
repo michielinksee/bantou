@@ -12,18 +12,13 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Transaction, ExclusionResult } from '../classifier/types.js';
 import { normalizeMemo } from '../classifier/normalize.js';
 import { keywordMatches } from '../classifier/keyword-match.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { resolveDataDir } from '../data-dir.js';
 
 function defaultDataDir(): string {
-  const envDir = process.env.COCKPIT_DATA_DIR;
-  if (envDir) return envDir;
-  return path.resolve(__dirname, '../../../../data');
+  return resolveDataDir(import.meta.url);
 }
 
 interface ExclusionRule {

@@ -10,9 +10,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Transaction, ClassificationResult } from '../classifier/types.js';
 import { normalizeMemo } from '../classifier/normalize.js';
+import { resolveDataDir } from '../data-dir.js';
 import type {
   TaxRuleConfig,
   TaxRuleResult,
@@ -21,15 +21,10 @@ import type {
   AssetCapitalizationTier,
 } from './types.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 // ── Helpers ────────────────────────────────────────────────────────
 
 function defaultDataDir(): string {
-  const envDir = process.env.COCKPIT_DATA_DIR;
-  if (envDir) return envDir;
-  return path.resolve(__dirname, '../../../../data');
+  return resolveDataDir(import.meta.url);
 }
 
 function containsAny(haystack: string, needles: string[]): boolean {

@@ -333,8 +333,80 @@ describe('E2E: importCsv full pipeline', () => {
 
     expect(result.csv_output).toBeDefined();
     expect(result.csv_output).toContain('行番号');
+    expect(result.csv_output).toContain('税区分コード');
+    expect(result.csv_output).toContain('要確認理由');
     expect(result.markdown_report).toBeDefined();
     expect(result.markdown_report).toContain('# CSV Import Report');
+  });
+
+  it('should neutralize spreadsheet formulas in exported text fields', async () => {
+    const csv = `日付,金額,摘要,取引先
+2026-08-20,1000,=HYPERLINK("https://example.invalid"),+CMD`;
+    const result = await importCsv(
+      csv,
+      makeClassifier(),
+      makeExclusion(),
+      new ConfidenceRouter(),
+      {
+        source: 'generic',
+        mapping: { date: '日付', amount: '金額', memo: '摘要', partner_name: '取引先' },
+      },
+    );
+
+    expect(result.csv_output).toContain("'=HYPERLINK");
+    expect(result.csv_output).toContain("'+CMD");
+  });
+
+  it('should apply company-scoped corrections only when import company_id matches', async () => {
+    const memory = makeMemory();
+    memory.rememberCorrection({
+      memo_pattern: 'スターバックス 渋谷店',
+      to_category_id: 'entertainment',
+      to_category_name_ja: '交際費',
+      reason: '顧客同席',
+      company_id: 42,
+    });
+    memory.save();
+    const csv = `日付,金額,摘要,取引先
+2026-08-20,680,スターバックス 渋谷店,スターバックス`;
+    const baseOptions = {
+      source: 'generic' as const,
+      mapping: { date: '日付', amount: '金額', memo: '摘要', partner_name: '取引先' },
+      memory,
+      taxRuleEngine: makeTaxRuleEngine(),
+    };
+
+    const unscoped = await importCsv(csv, makeClassifier(), makeExclusion(), new ConfidenceRouter(), baseOptions);
+    const scoped = await importCsv(csv, makeClassifier(), makeExclusion(), new ConfidenceRouter(), {
+      ...baseOptions,
+      company_id: 42,
+    });
+    const unscopedRow = [...unscoped.auto_register, ...unscoped.auto_register_with_log, ...unscoped.human_review][0];
+    const scopedRow = [...scoped.auto_register, ...scoped.auto_register_with_log, ...scoped.human_review][0];
+
+    expect(unscopedRow.category_name_ja).toBe('会議費');
+    expect(scopedRow.category_name_ja).toBe('交際費');
+  });
+
+  it('should count classified human-review items in classification_rate', async () => {
+    const csv = `日付,金額,摘要,取引先
+2026-08-01,680,スターバックス 渋谷店,スターバックス`;
+    const result = await importCsv(
+      csv,
+      makeClassifier(),
+      makeExclusion(),
+      new ConfidenceRouter(),
+      {
+        source: 'generic',
+        mapping: { date: '日付', amount: '金額', memo: '摘要', partner_name: '取引先' },
+        taxRuleEngine: makeTaxRuleEngine(),
+      },
+    );
+
+    expect(result.human_review).toHaveLength(1);
+    expect(result.human_review[0].classified).toBe(true);
+    expect(result.summary.classification_rate).toBe('100.0%');
+    expect(result.markdown_report).toContain('| **Classification rate** | **100.0%** |');
   });
 
   it('should have a classification rate above 80%', async () => {

@@ -40,6 +40,7 @@ export async function importCsv(
   opts: {
     source?: CsvSource;
     mapping?: ColumnMapping;
+    company_id?: number;
     memory?: CockpitMemory;
     taxRuleEngine?: TaxRuleEngine;
   } = {},
@@ -93,8 +94,11 @@ export async function importCsv(
   const excludedTxns: ClassifiedTransaction[] = [];
 
   for (const { rowNumber, transaction } of parsed) {
+    const scopedTransaction = opts.company_id !== undefined
+      ? { ...transaction, company_id: opts.company_id }
+      : transaction;
     const ct = await classifyTransaction(
-      rowNumber, transaction, classifier, exclusion, router, opts.memory, opts.taxRuleEngine,
+      rowNumber, scopedTransaction, classifier, exclusion, router, opts.memory, opts.taxRuleEngine,
     );
 
     switch (ct.action) {
@@ -115,8 +119,9 @@ export async function importCsv(
   }
 
   // 5. Build result
-  const totalClassified = autoRegister.length + autoRegisterWithLog.length;
-  const totalProcessed = parsed.length;
+  const allResults = [...autoRegister, ...autoRegisterWithLog, ...humanReview, ...excludedTxns];
+  const totalClassified = allResults.filter(ct => !ct.excluded && ct.classified).length;
+  const totalProcessed = allResults.filter(ct => !ct.excluded).length;
   const classificationRate = totalProcessed > 0
     ? ((totalClassified / totalProcessed) * 100).toFixed(1) + '%'
     : '0%';
@@ -145,8 +150,17 @@ export async function importCsv(
       excluded_count: excludedTxns.length,
       classification_rate: classificationRate,
     },
-    csv_output: buildCsvOutput([...autoRegister, ...autoRegisterWithLog, ...humanReview, ...excludedTxns]),
-    markdown_report: buildMarkdownReport(adapter, parsed.length, skipped, autoRegister, autoRegisterWithLog, humanReview, excludedTxns),
+    csv_output: buildCsvOutput(allResults),
+    markdown_report: buildMarkdownReport(
+      adapter,
+      parsed.length,
+      skipped,
+      autoRegister,
+      autoRegisterWithLog,
+      humanReview,
+      excludedTxns,
+      classificationRate,
+    ),
   };
 
   return result;
@@ -365,7 +379,7 @@ function emptyResult(error: string, warnings: string[] = []): ImportResult {
 function buildCsvOutput(transactions: ClassifiedTransaction[]): string {
   const headers = [
     '行番号', '日付', '金額', '摘要', '取引先',
-    '分類結果', '勘定科目', '信頼度', 'アクション', 'フラグ',
+    '分類結果', '勘定科目', '税区分コード', '信頼度', 'アクション', '要確認理由', 'フラグ',
   ];
   const lines = [headers.join(',')];
 
@@ -378,8 +392,10 @@ function buildCsvOutput(transactions: ClassifiedTransaction[]): string {
       csvEscape(ct.transaction.partner_name || ''),
       csvEscape(ct.category_name_ja || (ct.excluded ? `除外: ${ct.exclusion_rule}` : '未分類')),
       ct.freee_account_code ? String(ct.freee_account_code) : '',
+      typeof ct.tax_code === 'number' ? String(ct.tax_code) : '',
       ct.confidence || '',
       ct.action,
+      csvEscape(ct.routing_reasons.join(';')),
       ct.routing_flags.join(';'),
     ];
     lines.push(cols.join(','));
@@ -389,10 +405,11 @@ function buildCsvOutput(transactions: ClassifiedTransaction[]): string {
 }
 
 function csvEscape(value: string): string {
-  if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-    return '"' + value.replace(/"/g, '""') + '"';
+  const safeValue = /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : value;
+  if (safeValue.includes(',') || safeValue.includes('"') || safeValue.includes('\n')) {
+    return '"' + safeValue.replace(/"/g, '""') + '"';
   }
-  return value;
+  return safeValue;
 }
 
 /**
@@ -406,15 +423,13 @@ function buildMarkdownReport(
   autoRegisterWithLog: ClassifiedTransaction[],
   humanReview: ClassifiedTransaction[],
   excluded: ClassifiedTransaction[],
+  classificationRate: string,
 ): string {
   const total = parsedCount;
   const autoCount = autoRegister.length;
   const autoLogCount = autoRegisterWithLog.length;
   const reviewCount = humanReview.length;
   const excludedCount = excluded.length;
-  const classRate = total > 0
-    ? (((autoCount + autoLogCount) / total) * 100).toFixed(1)
-    : '0';
 
   let md = `# CSV Import Report\n\n`;
   md += `**Source**: ${adapter.label}\n`;
@@ -429,7 +444,7 @@ function buildMarkdownReport(
   md += `| Auto-register with log (medium) | ${autoLogCount} |\n`;
   md += `| Human review required | ${reviewCount} |\n`;
   md += `| Excluded (Stage 0) | ${excludedCount} |\n`;
-  md += `| **Classification rate** | **${classRate}%** |\n\n`;
+  md += `| **Classification rate** | **${classificationRate}** |\n\n`;
 
   // Category breakdown
   const categoryMap = new Map<string, { count: number; total: number }>();
