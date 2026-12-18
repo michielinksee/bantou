@@ -76,4 +76,4 @@ After generating the review package:
 - `generate_monthly_report` — produce monthly statistics
 - `recall_memory` — check existing correction patterns
 - `correct_classification` — persist approved corrections
-- `list_freee_deals` — fetch transaction data
+- Official freee MCP (`GET /api/1/deals`) — fetch transaction data; pass the deals to `generate_monthly_report` as `transactions`

@@ -38,7 +38,7 @@ async function rawCall(name, args) {
 try {
   await client.connect(transport);
   const tools = await client.listTools();
-  assert.equal(tools.tools.length, 13);
+  assert.equal(tools.tools.length, 8);
 
   const csv = '取引日,勘定科目,税区分,金額,備考\n2026-08-01,,課対仕入10%,680,スターバックス 渋谷店\n';
   const first = await call('import_csv', { csv_content: csv, source: 'freee_export' });

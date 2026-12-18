@@ -1,35 +1,31 @@
 #!/usr/bin/env node
-// @kansei-link/cockpit — Pre-built accounting automation MCP server for Japanese tax firms.
+// @kansei-link/bantou — Pre-built accounting automation MCP server for Japanese tax firms.
 //
-// Tools (v0.0.5-pre):
+// 番頭は freee に直接つながない（0.3.0〜）。freee の読み書きは freee 公式 MCP
+// (https://mcp.freee.co.jp/mcp) に任せ、エージェントが取ってきた取引を
+// 下の道具に渡す。番頭側でトークンは持たない。
+//
+// Tools:
 //   - classify_transaction:    Stage 1 keyword + Stage 2 Claude API fallback
 //   - check_exclusion:         Stage 0 = 7-rule exclusion filter
 //   - import_csv:              Multi-platform CSV import (弥生/freee/MF/汎用) + classification pipeline
 //   - generate_monthly_report: Monthly review report generation
 //   - correct_classification:  税理士修正フィードバック (Memory caveat layer — 永続記憶)
 //   - recall_memory:           過去パターン・修正履歴検索
-//   - list_freee_deals:        List transactions from freee API
-//   - list_freee_companies:    List all companies accessible by token (multi-company batch)
-//   - freee_doctor:            One-shot freee connection diagnostic (token source / expiry / which company_id)
-//   - reconcile_cross_saas:    freee ↔ MF double-entry detection (= MF connector pending)
-//   - check_duplicate:         Existing transaction lookup in target SaaS
-//   - upsert_partner:          取引先 master auto-creation
-//   - nightly_run:             Nightly batch pipeline orchestrator (Memory-enabled)
-//
-// Architecture: see kansei-link-cockpit/docs/architecture.md
+//   - check_duplicate:         渡された既存取引との二重登録チェック
+//   - nightly_run:             渡された取引の一括仕分け (Memory-enabled)
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { loadFreeeSecrets } from './secrets.js';
-import { FreeeConnector } from './connectors/freee.js';
-import { runFreeeDoctor } from './freee-doctor.js';
 import { KeywordClassifier } from './classifier/keyword-classifier.js';
 import { ClaudeClassifier } from './classifier/claude-classifier.js';
 import { TwoStageClassifier } from './classifier/two-stage-classifier.js';
 import { ExclusionChecker } from './exclusion/exclusion-checker.js';
 import { NightlyPipeline } from './pipeline/nightly-pipeline.js';
 import { ConfidenceRouter } from './pipeline/confidence-router.js';
+import { findDuplicates, duplicateSearchWindow } from './pipeline/duplicate-check.js';
+import { DealInput, NightlyCompanyInput } from './freee/types.js';
 import { Transaction } from './classifier/types.js';
 import { importCsv } from './adapters/index.js';
 import { CsvSource, ColumnMapping } from './adapters/types.js';
@@ -41,7 +37,7 @@ import {
 } from './memory/cockpit-memory.js';
 import { TaxRuleEngine } from './tax-rules/tax-rule-engine.js';
 
-const SERVER_VERSION = '0.2.3';
+const SERVER_VERSION = '0.3.0';
 
 // Lazy-init: load Stage 1 + Stage 2 at startup. Stage 2 optional (= requires ANTHROPIC_API_KEY).
 const keywordClassifier = new KeywordClassifier();
@@ -58,23 +54,30 @@ const memory = new CockpitMemory(resolveMemoryStorePath(
 ));
 const taxRuleEngine = new TaxRuleEngine();
 
-let freeeConnector: FreeeConnector | null = null;
-function getFreeeConnector(): FreeeConnector {
-  if (!freeeConnector) {
-    const secrets = loadFreeeSecrets();
-    freeeConnector = new FreeeConnector(secrets);
-  }
-  return freeeConnector;
-}
-
 const server = new Server(
-  { name: '@kansei-link/cockpit', version: SERVER_VERSION },
+  { name: '@kansei-link/bantou', version: SERVER_VERSION },
   {
     capabilities: {
       tools: {},
     },
   }
 );
+
+const DEAL_SCHEMA = {
+  type: 'object',
+  description: 'freee の取引 1 件（/api/1/deals の要素をそのまま渡してよい）',
+  properties: {
+    id: { type: ['number', 'string'] },
+    issue_date: { type: 'string', description: 'YYYY-MM-DD' },
+    amount: { type: 'number' },
+    partner_name: { type: 'string' },
+    memo: { type: 'string' },
+    description: { type: 'string' },
+    ref_number: { type: 'string' },
+    details: { type: 'array', items: { type: 'object' } },
+  },
+  required: ['issue_date', 'amount'],
+};
 
 const TOOLS = [
   {
@@ -137,7 +140,7 @@ const TOOLS = [
   {
     name: 'generate_monthly_report',
     description:
-      'Generate a monthly review report. Takes transaction data (from freee API or CSV import), classifies all transactions, detects anomalies, and produces a structured Markdown report with category breakdown, anomaly alerts, and review items. Designed for tax accountants to present to clients.',
+      'Generate a monthly review report. Takes transaction data (fetched with the official freee MCP, or from a CSV import), classifies all transactions, detects anomalies, and produces a structured Markdown report with category breakdown, anomaly alerts, and review items. Designed for tax accountants to present to clients.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -155,7 +158,7 @@ const TOOLS = [
             },
             required: ['amount', 'memo', 'date'],
           },
-          description: 'Array of transactions to analyze. If omitted, fetches from freee API for the given month.',
+          description: 'Array of transactions to analyze (required). For freee, fetch the month\'s deals with the official freee MCP and pass them here.',
         },
         compare_transactions: {
           type: 'array',
@@ -173,81 +176,27 @@ const TOOLS = [
         },
         compare_label: { type: 'string', description: 'Comparison label (e.g. "前月", "前年同月")', default: '前月' },
         format: { type: 'string', enum: ['markdown', 'json'], default: 'markdown' },
-        use_freee: { type: 'boolean', description: 'Fetch transactions from freee API instead of providing them', default: false },
       },
-      required: ['month'],
-    },
-  },
-  {
-    name: 'list_freee_deals',
-    description:
-      'List transactions (取引) from freee API for the configured company. Useful for sync + classification dogfood.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        type: { type: 'string', enum: ['income', 'expense'], description: 'Filter by income or expense' },
-        start_issue_date: { type: 'string', description: 'YYYY-MM-DD' },
-        end_issue_date: { type: 'string', description: 'YYYY-MM-DD' },
-        limit: { type: 'number', default: 20 },
-        offset: { type: 'number', default: 0 },
-      },
-    },
-  },
-  {
-    name: 'list_freee_companies',
-    description:
-      'List all companies (事業所) accessible by the configured freee OAuth token. Returns company IDs + names. Used for multi-company batch processing.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'freee_doctor',
-    description:
-      'Diagnose the freee connection in ONE shot. Checks: (1) where the access token is sourced (FREEE_ACCESS_TOKEN env vs secrets file), (2) whether the token is expired (24h TTL, no auto-refresh), (3) lists ALL 事業所 the token can access and flags whether your configured company_id is live — fixes the "which of my test companies is the real one?" problem. Run this FIRST whenever a freee call fails.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'reconcile_cross_saas',
-    description:
-      'Cross-SaaS reconciliation (= freee ↔ MF). Currently freee-only mode (= MF connector pending Phase 1.B). Detects duplicate fingerprints within freee.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        period_start: { type: 'string' },
-        period_end: { type: 'string' },
-      },
-      required: ['period_start', 'period_end'],
+      required: ['month', 'transactions'],
     },
   },
   {
     name: 'check_duplicate',
     description:
-      'Check if a transaction already exists in freee (= by date + amount + memo prefix). Use BEFORE register to prevent double-posting.',
+      'Check if a transaction already exists among deals you pass in (= by date + amount + memo prefix). Bantou does not connect to freee: fetch the deals around the date (±7 days) with the official freee MCP (GET /api/1/deals) and pass them as existing_deals. Use BEFORE registering to prevent double-posting.',
     inputSchema: {
       type: 'object',
       properties: {
-        date: { type: 'string' },
+        date: { type: 'string', description: 'YYYY-MM-DD' },
         amount: { type: 'number' },
         memo: { type: 'string' },
+        existing_deals: {
+          type: 'array',
+          description: 'Deals already in the books, fetched with the official freee MCP for date ±7 days',
+          items: DEAL_SCHEMA,
+        },
       },
-      required: ['date', 'amount', 'memo'],
-    },
-  },
-  {
-    name: 'upsert_partner',
-    description:
-      '取引先マスタ auto-creation in freee. Fuzzy match against existing partners; if new, create. Returns partner_id.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        partner_name: { type: 'string' },
-      },
-      required: ['partner_name'],
+      required: ['date', 'amount', 'memo', 'existing_deals'],
     },
   },
   {
@@ -289,17 +238,35 @@ const TOOLS = [
   {
     name: 'nightly_run',
     description:
-      'Nightly batch pipeline. Processes ALL companies accessible by the token (= multi-company batch). Pipeline per company: fetch unprocessed (status=unsettled) → Stage 0 exclusion → Stage 1+2 classify → confidence routing (high=auto, medium=auto+log, low=human_review) → aggregate summary. Currently dry-run only (write-back pending Phase 1.B).',
+      'Nightly batch pipeline over deals you pass in. Bantou does not connect to freee: list the companies and fetch each company\'s deals (and optionally partner names) with the official freee MCP, then pass them here. Pipeline per company: Stage 0 exclusion → memory recall → Stage 1+2 classify → confidence routing (high=auto, medium=auto+log, low=human_review) → aggregate summary. Read-only: nothing is written to freee.',
     inputSchema: {
       type: 'object',
       properties: {
-        dry_run: { type: 'boolean', default: true, description: 'Currently always dry_run (= write-back pending Phase 1.B)' },
-        company_ids: { type: 'array', items: { type: 'number' }, description: 'Override: process only these company IDs (default: all accessible)' },
-        concurrency: { type: 'number', default: 3, description: 'Max parallel companies (default: 3, freee rate limit safe)' },
-        deals_per_company: { type: 'number', default: 100, description: 'Max deals fetched per company' },
-        period_start: { type: 'string', description: 'YYYY-MM-DD start date filter' },
-        period_end: { type: 'string', description: 'YYYY-MM-DD end date filter' },
+        companies: {
+          type: 'array',
+          description: 'One entry per 顧問先',
+          items: {
+            type: 'object',
+            properties: {
+              company_id: { type: 'number', description: 'freee 事業所 ID' },
+              company_name: { type: 'string' },
+              deals: {
+                type: 'array',
+                description: 'Deals fetched with the official freee MCP (GET /api/1/deals)',
+                items: DEAL_SCHEMA,
+              },
+              known_partners: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Partner names from GET /api/1/partners. When given, deals with a partner not in the list go to human_review. When omitted, the new-partner check is skipped.',
+              },
+            },
+            required: ['company_id', 'deals'],
+          },
+        },
+        company_ids: { type: 'array', items: { type: 'number' }, description: 'Optional: process only these company IDs out of companies' },
       },
+      required: ['companies'],
     },
   },
 ];
@@ -402,42 +369,12 @@ async function handleGenerateMonthlyReport(args: any): Promise<string> {
     return JSON.stringify({ ok: false, error: 'month must be YYYY-MM format' }, null, 2);
   }
 
-  let transactions: Transaction[] = args.transactions || [];
-
-  // If use_freee = true and no transactions provided, fetch from freee
-  if (args.use_freee && transactions.length === 0) {
-    try {
-      const conn = getFreeeConnector();
-      const [year, mon] = month.split('-');
-      const startDate = `${year}-${mon}-01`;
-      // Calculate last day of month
-      const lastDay = new Date(parseInt(year), parseInt(mon), 0).getDate();
-      const endDate = `${year}-${mon}-${String(lastDay).padStart(2, '0')}`;
-
-      const deals = await conn.listDeals({
-        start_issue_date: startDate,
-        end_issue_date: endDate,
-        limit: 500,
-      });
-
-      transactions = deals.map(d => ({
-        amount: d.amount,
-        memo: d.memo || d.description || d.details?.[0]?.description || d.ref_number || '',
-        date: d.issue_date,
-        partner_name: d.partner_name,
-      }));
-    } catch (err: any) {
-      return JSON.stringify({
-        ok: false,
-        error: `Failed to fetch from freee: ${err.message}. Provide transactions directly or fix freee connection.`,
-      }, null, 2);
-    }
-  }
+  const transactions: Transaction[] = Array.isArray(args.transactions) ? args.transactions : [];
 
   if (transactions.length === 0) {
     return JSON.stringify({
       ok: false,
-      error: 'No transactions provided. Either pass transactions array or set use_freee=true.',
+      error: 'No transactions provided. Pass a transactions array. For freee, fetch the month\'s deals with the official freee MCP first.',
     }, null, 2);
   }
 
@@ -559,137 +496,60 @@ function handleRecallMemory(args: any): string {
   return JSON.stringify(result, null, 2);
 }
 
-async function handleListFreeeDeals(args: any): Promise<string> {
-  const conn = getFreeeConnector();
-  const deals = await conn.listDeals({
-    type: args.type,
-    start_issue_date: args.start_issue_date,
-    end_issue_date: args.end_issue_date,
-    limit: args.limit,
-    offset: args.offset,
-  });
-  return JSON.stringify({
-    ok: true,
-    company_id: conn.companyId,
-    company_name: conn.companyName,
-    count: deals.length,
-    deals: deals.map(d => ({
-      id: d.id,
-      date: d.issue_date,
-      type: d.type,
-      amount: d.amount,
-      partner_id: d.partner_id,
-      partner_name: d.partner_name,
-      ref_number: d.ref_number,
-      description: d.description,
-      memo: d.memo,
-      status: d.status,
-    })),
-  }, null, 2);
-}
-
-async function handleReconcileCrossSaas(args: any): Promise<string> {
-  // MF connector is not yet implemented (= Phase 1.B). For now, return placeholder.
-  return JSON.stringify({
-    ok: false,
-    error: 'NOT_IMPLEMENTED',
-    todo: 'MF connector pending Phase 1.B. Current implementation will detect freee-internal duplicates only.',
-  }, null, 2);
-}
-
-async function handleCheckDuplicate(args: any): Promise<string> {
-  const conn = getFreeeConnector();
-  // Fetch recent deals around the given date, then match by fingerprint
-  const target = {
-    date: args.date,
-    amount: args.amount,
-    memo: String(args.memo || '').slice(0, 40),
-  };
-  // Look ±7 days
-  const dateObj = new Date(args.date);
-  const startDate = new Date(dateObj.getTime() - 7 * 86400 * 1000).toISOString().slice(0, 10);
-  const endDate = new Date(dateObj.getTime() + 7 * 86400 * 1000).toISOString().slice(0, 10);
-  const deals = await conn.listDeals({ start_issue_date: startDate, end_issue_date: endDate, limit: 100 });
-  const matches = deals.filter(d =>
-    d.issue_date === target.date &&
-    Math.abs(d.amount - target.amount) < 1 &&
-    (d.memo || '').slice(0, 40) === target.memo
-  );
+function handleCheckDuplicate(args: any): string {
+  const date = String(args.date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return JSON.stringify({ ok: false, error: 'date must be YYYY-MM-DD' }, null, 2);
+  }
+  if (typeof args.amount !== 'number' || !Number.isFinite(args.amount)) {
+    return JSON.stringify({ ok: false, error: 'amount must be a number' }, null, 2);
+  }
+  const window = duplicateSearchWindow(date);
+  if (!Array.isArray(args.existing_deals)) {
+    return JSON.stringify({
+      ok: false,
+      error: 'existing_deals is required. Bantou does not connect to freee: fetch the deals with the official freee MCP and pass them here.',
+      fetch_hint: {
+        tool: 'official freee MCP',
+        path: '/api/1/deals',
+        start_issue_date: window.start,
+        end_issue_date: window.end,
+      },
+    }, null, 2);
+  }
+  const existing = args.existing_deals as DealInput[];
+  const matches = findDuplicates({ date, amount: args.amount, memo: String(args.memo || '') }, existing);
   return JSON.stringify({
     ok: true,
     duplicate_found: matches.length > 0,
     match_count: matches.length,
-    matches: matches.map(m => ({ id: m.id, date: m.issue_date, amount: m.amount })),
+    matches: matches.map(m => ({ id: m.id, date: m.date, amount: m.amount })),
+    compared_count: existing.length,
+    expected_window: window,
   }, null, 2);
-}
-
-async function handleUpsertPartner(args: any): Promise<string> {
-  const conn = getFreeeConnector();
-  const partners = await conn.listPartners({ limit: 100 });
-  const target = String(args.partner_name || '').trim();
-  const existing = partners.find(p => p.name === target);
-  if (existing) {
-    return JSON.stringify({
-      ok: true,
-      action: 'found_existing',
-      partner_id: existing.id,
-      partner_name: existing.name,
-    }, null, 2);
-  }
-  // POST /partners not implemented yet (= write deferred to Phase 1.B)
-  return JSON.stringify({
-    ok: false,
-    error: 'WRITE_NOT_IMPLEMENTED',
-    todo: 'POST /partners write deferred to Phase 1.B. Currently read-only fuzzy match.',
-    suggested_name: target,
-  }, null, 2);
-}
-
-async function handleListFreeeCompanies(): Promise<string> {
-  const conn = getFreeeConnector();
-  const companies = await conn.listCompanies();
-  return JSON.stringify({
-    ok: true,
-    count: companies.length,
-    companies: companies.map(c => ({
-      id: c.id,
-      display_name: c.display_name,
-      contact_name: c.contact_name,
-      fiscal_yearmonth: c.fiscal_yearmonth,
-    })),
-  }, null, 2);
-}
-
-async function handleFreeeDoctor(): Promise<string> {
-  const report = await runFreeeDoctor();
-  return JSON.stringify(report, null, 2);
 }
 
 /**
- * Nightly batch pipeline for multi-company processing.
+ * Nightly batch over deals the agent fetched with the official freee MCP.
  *
- * Replaces the old single-company loop with the full NightlyPipeline:
- *   - Multi-company support (list_companies → parallel processing)
- *   - Unprocessed filter (status = 'unsettled')
+ *   - Multi-company (one entry per 顧問先 in `companies`)
  *   - Confidence routing (high/medium/low → auto/auto+log/human)
  *   - Business rule guards (100万超/新規取引先/月次決算期間)
  *   - Batch summary (Slack-ready format)
+ *   - Read-only: never writes to freee
  */
 async function handleNightlyRun(args: any): Promise<string> {
-  const conn = getFreeeConnector();
-  const pipeline = new NightlyPipeline(conn, classifier, exclusion, {
-    dry_run: args.dry_run !== false, // default true
+  if (!Array.isArray(args?.companies) || args.companies.length === 0) {
+    return JSON.stringify({
+      ok: false,
+      error: 'companies is required. Bantou does not connect to freee: list the companies and fetch each company\'s deals with the official freee MCP, then pass them as companies: [{ company_id, company_name, deals, known_partners? }].',
+    }, null, 2);
+  }
+  const pipeline = new NightlyPipeline(classifier, exclusion, {
     company_ids: args.company_ids,
-    concurrency: args.concurrency ?? 3,
-    deals_per_company: args.deals_per_company ?? 100,
-    period_start: args.period_start,
-    period_end: args.period_end,
   }, memory);
 
-  const result = await pipeline.run();
-
-  // Return the full result but trim per-transaction details to keep response manageable.
-  // Full review_queue and sample are included for each company.
+  const result = await pipeline.run(args.companies as NightlyCompanyInput[]);
   return JSON.stringify(result, null, 2);
 }
 
@@ -708,12 +568,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'check_exclusion': text = handleCheckExclusion(args); break;
       case 'import_csv': text = await handleImportCsv(args); break;
       case 'generate_monthly_report': text = await handleGenerateMonthlyReport(args); break;
-      case 'list_freee_deals': text = await handleListFreeeDeals(args); break;
-      case 'list_freee_companies': text = await handleListFreeeCompanies(); break;
-      case 'freee_doctor': text = await handleFreeeDoctor(); break;
-      case 'reconcile_cross_saas': text = await handleReconcileCrossSaas(args); break;
-      case 'check_duplicate': text = await handleCheckDuplicate(args); break;
-      case 'upsert_partner': text = await handleUpsertPartner(args); break;
+      case 'check_duplicate': text = handleCheckDuplicate(args); break;
       case 'correct_classification': text = handleCorrectClassification(args); break;
       case 'recall_memory': text = handleRecallMemory(args); break;
       case 'nightly_run': text = await handleNightlyRun(args); break;
@@ -730,11 +585,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error(`[@kansei-link/cockpit] MCP server ready on stdio (v${SERVER_VERSION})`);
+console.error(`[@kansei-link/bantou] MCP server ready on stdio (v${SERVER_VERSION})`);
 console.error(`  Stage 1: ${keywordClassifier.getCategoriesCount()} categories, ${keywordClassifier.getKeywordsCount()} keywords (v${keywordClassifier.getVersion()})`);
 console.error(`  Stage 2: ${claudeClassifier ? `enabled (${claudeClassifier.getModel()})` : 'disabled (set ANTHROPIC_API_KEY to enable)'}`);
 console.error(`  Exclusion: ${exclusion.getRulesCount()} rules (v${exclusion.getVersion()})`);
-console.error(`  Pipeline: Multi-company batch + confidence routing enabled`);
+console.error(`  Pipeline: Multi-company batch + confidence routing enabled (deals passed in; freee via the official freee MCP)`);
 console.error(`  CSV Import: 弥生/freee/MF/generic auto-detect enabled`);
 console.error(`  Reports: monthly review report generation enabled`);
 console.error(`  Memory: ${memory.getPatternCount()} patterns, ${memory.getCorrectionCount()} corrections loaded`);

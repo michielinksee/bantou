@@ -1,6 +1,6 @@
 {
   "name": "@kansei-link/bantou",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "mcpName": "io.github.michielinksee/bantou",
   "description": "番頭 — AI仕訳アシスタント。日本の税理士事務所向け会計自動化MCPサーバー。freee・弥生・MF・TKC対応。修正を永久記憶し、使うほど賢くなる。",
   "type": "module",
@@ -21,10 +21,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc",
+    "clean": "node -e \"require('fs').rmSync('./dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "doctor:freee": "tsx src/bin/freee-doctor.ts",
     "test": "vitest run",
     "smoke:mcp": "node tests/smoke-mcp-e2e.mjs",
     "smoke": "node tests/smoke.mjs",

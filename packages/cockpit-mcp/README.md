@@ -74,6 +74,26 @@ CSV Input
 - **Asset classification**: Expense / depreciable asset / lump-sum depreciable asset / small-value asset based on acquisition cost tiers
 - **Invoice checker**: Registration number validation, transitional credit periods (2023-10 through 2029-09)
 
+## freee との接続（0.3.0〜）
+
+番頭は freee に直接つなぎません。freee の読み書きは **freee 公式 MCP**
+（`https://mcp.freee.co.jp/mcp`）に任せます。番頭側に freee のトークンを
+入れる必要はなく、期限切れで止まることもありません。
+
+1. お使いの AI ツールに freee 公式 MCP を追加してログインする
+2. エージェントが公式 MCP で取引（`GET /api/1/deals`）を取る
+3. その取引を番頭の `nightly_run` / `check_duplicate` / `generate_monthly_report` に渡す
+
+番頭は渡された取引を仕分けるだけで、freee への書き込みはしません。
+
+### 0.2.x からの変更
+
+- 廃止: `list_freee_deals` / `list_freee_companies` / `freee_doctor` / `upsert_partner` / `reconcile_cross_saas`（公式 MCP を使ってください）
+- `nightly_run`: `companies: [{ company_id, company_name, deals, known_partners? }]` を受け取る形に変更
+- `check_duplicate`: 比べる相手を `existing_deals` で渡す形に変更
+- `generate_monthly_report`: `use_freee` を廃止。`transactions` が必須
+- 環境変数 `FREEE_ACCESS_TOKEN` / `FREEE_COMPANY_ID` と `~/.claude/secrets/freee-cockpit-dev.json` は読まなくなりました
+
 ## Configuration
 
 ### Environment Variables
