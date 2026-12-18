@@ -1,4 +1,4 @@
-# @kansei-link/cockpit
+# 番頭 (Bantou) — @kansei-link/bantou
 
 MCP (Model Context Protocol) server for Japanese tax accountant workflow automation.
 
@@ -6,27 +6,43 @@ MCP (Model Context Protocol) server for Japanese tax accountant workflow automat
 
 ## Installation
 
-```bash
-npm install @kansei-link/cockpit
-```
-
-## Quick Start
-
-Add to your `claude_desktop_config.json`:
+Add to your MCP client config (e.g. `claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
-    "cockpit": {
+    "bantou": {
       "command": "npx",
-      "args": ["@kansei-link/cockpit"],
+      "args": ["-y", "@kansei-link/bantou@latest"],
       "env": {
-        "COCKPIT_DATA_DIR": "/path/to/data"
+        "ANTHROPIC_API_KEY": "sk-ant-... (optional, enables Stage 2 AI classification)"
       }
     }
   }
 }
 ```
+
+For freee, also add the official freee MCP (`https://mcp.freee.co.jp/mcp`) and sign in. Bantou itself needs no freee token — see [freee との接続](#freee-との接続030).
+
+Claude Code users can install the plugin (skills + commands + both MCP servers):
+
+```
+/plugin marketplace add michielinksee/bantou
+/plugin install bantou@bantou-marketplace
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `classify_transaction` | 勘定科目・税区分を判定（キーワード辞書 → AI） |
+| `check_exclusion` | 自動仕訳してはいけない取引を 7 つのルールで除外 |
+| `import_csv` | 弥生 / freee / MF / 汎用 CSV を取り込んで一括分類 |
+| `generate_monthly_report` | 月次レビュー用のレポートを作成 |
+| `correct_classification` | 税理士の修正を記憶し、次回から自動で適用 |
+| `recall_memory` | 過去の分類パターンと修正履歴を検索 |
+| `check_duplicate` | 渡された既存取引と突き合わせて二重登録を検出 |
+| `nightly_run` | 渡された全顧問先の取引を一括で仕分け（読み取りのみ） |
 
 ## Key Features
 
@@ -35,7 +51,7 @@ Add to your `claude_desktop_config.json`:
 - **CSV adapters** -- Auto-detect and parse Yayoi (弥生), freee, and generic CSV formats
 - **Persistent memory** -- Linksee Memory integration that learns from corrections and recalls learned patterns
 - **Confidence routing** -- Automatic routing to `auto_register`, `auto_register_with_log`, or `human_review` based on confidence scores and business rules
-- **200 tests** -- Comprehensive test suite including end-to-end integration tests
+- **216 tests** -- Comprehensive test suite including end-to-end integration tests
 
 ## Architecture
 
@@ -100,7 +116,10 @@ CSV Input
 
 | Variable | Description | Default |
 |---|---|---|
-| `COCKPIT_DATA_DIR` | Path to data directory containing keyword dictionaries and tax rules | `./data` |
+| `ANTHROPIC_API_KEY` | Enables Stage 2 AI classification. Without it, only the keyword dictionary is used | (unset) |
+| `CLAUDE_MODEL` | Model used for Stage 2 | `claude-haiku-4-5` |
+| `COCKPIT_MEMORY_PATH` | Where corrections and learned patterns are stored | `~/.cockpit-mcp/memory.json` |
+| `COCKPIT_DATA_DIR` | Path to data directory containing keyword dictionaries and tax rules | bundled `data/` |
 
 ### Data Files
 
