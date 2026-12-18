@@ -1,7 +1,7 @@
 {
   "name": "bantou",
   "displayName": "番頭 — AI仕訳アシスタント",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "AI-powered bookkeeping automation for Japanese tax accountants. Supports freee, Yayoi, MoneyForward, TKC.",
   "author": {
     "name": "Synapse Arrows PTE. LTD.",
@@ -12,7 +12,14 @@
   "mcpServers": {
     "bantou": {
       "command": "npx",
-      "args": ["-y", "@kansei-link/bantou@latest"]
+      "args": [
+        "-y",
+        "@kansei-link/bantou@latest"
+      ]
+    },
+    "freee": {
+      "type": "http",
+      "url": "https://mcp.freee.co.jp/mcp"
     }
   },
   "userConfig": {

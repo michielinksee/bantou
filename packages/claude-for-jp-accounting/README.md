@@ -10,7 +10,7 @@ This Claude Code plugin provides 5 core skills for Japanese accounting firms:
 2. **CSV Importer** — Auto-detects and imports CSV files from Yayoi, freee, MoneyForward, and generic bank/card exports
 3. **Correction Memory** — Learns from every tax accountant correction and never repeats the same mistake. Gets cheaper and faster over time
 4. **Monthly Closer** — Generates structured closing reports with category breakdown and month-over-month anomaly detection
-5. **Nightly Batch** — Processes all client companies overnight via freee API with confidence-based routing
+5. **Nightly Batch** — Processes all client companies overnight (deals fetched through the official freee MCP) with confidence-based routing
 
 ## Quick start
 
@@ -30,7 +30,7 @@ This conducts a 10-minute interview to configure the plugin for your firm's conv
 
 | Software | Import | API Integration |
 |---|---|---|
-| freee | CSV | OAuth API |
+| freee | CSV | Official freee MCP (sign in, no token to paste) |
 | Yayoi (弥生会計) | CSV (Format A/B) | -- |
 | MoneyForward | CSV | -- |
 | TKC | CSV | -- |

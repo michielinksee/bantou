@@ -38,7 +38,8 @@ export interface RoutingDecision {
 // ============================================================
 
 export interface ProcessedTransaction {
-  deal_id: number;
+  /** freee の取引 ID。渡されなかったときは一覧の中の位置（0 始まり） */
+  deal_id: number | string;
   company_id: number;
   issue_date: string;
   amount: number;
@@ -77,6 +78,9 @@ export interface CompanyBatchResult {
   ok: boolean;
   error?: string;
 
+  /** 新規取引先の判定をしたか。取引先マスタが渡されなかったら 'skipped' */
+  partner_check: 'checked' | 'skipped';
+
   summary: {
     auto_registered: number;
     auto_registered_with_log: number;
@@ -108,6 +112,7 @@ export interface CompanyBatchResult {
 
 export interface NightlyRunResult {
   ok: boolean;
+  /** 常に true。番頭は freee に書き込まない */
   dry_run: boolean;
   started_at: string;
   finished_at: string;

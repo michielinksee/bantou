@@ -10,7 +10,7 @@ Claude Code プラグインとして、税理士事務所の記帳業務を自�
 2. **CSV取込（CSV Importer）** — 弥生・freee・MF・銀行/カード明細の CSV を自動判別して取り込み
 3. **修正記憶（Correction Memory）** — 税理士の修正を永久記憶し、同じ間違いを二度としない。使うほど賢く・安くなる
 4. **月次締め（Monthly Closer）** — 勘定科目別集計・前月比異常検知付きの月次レポートを自動生成
-5. **夜間バッチ（Nightly Batch）** — freee API 経由で全顧問先を一括処理。信頼度別に自動分類/要確認を振り分け
+5. **夜間バッチ（Nightly Batch）** — freee 公式 MCP で取った取引を全顧問先ぶん一括処理。信頼度別に自動分類/要確認を振り分け
 
 ## はじめかた
 
@@ -36,7 +36,7 @@ claude plugin install bantou
 
 | ソフト | CSV取込 | API連携 |
 |---|---|---|
-| freee | 対応 | OAuth API |
+| freee | 対応 | freee 公式 MCP（ログインのみ・トークン貼り付け不要） |
 | 弥生会計 | 対応（形式A/B） | -- |
 | MFクラウド会計 | 対応 | -- |
 | TKC | 対応 | -- |

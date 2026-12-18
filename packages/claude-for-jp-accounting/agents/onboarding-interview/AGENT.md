@@ -64,8 +64,9 @@ After all 8 questions are answered:
    incorporating the firm's specific conventions
 2. Suggest keyword dictionary customizations based on the firm's
    accounting software and conventions
-3. If freee or Yayoi is the primary software, guide the API connection
-   setup (OAuth flow for freee, CSV export path for Yayoi)
+3. If freee or Yayoi is the primary software, guide the connection
+   setup (sign in to the official freee MCP for freee — Bantou needs no
+   freee token; CSV export path for Yayoi)
 4. Save the firm profile to `data/firm-profile.json`
 5. Confirm the setup is complete and suggest next steps:
    - Try `/jp-accounting:classify` with a sample transaction

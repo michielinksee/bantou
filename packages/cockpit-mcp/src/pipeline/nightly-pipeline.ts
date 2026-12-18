@@ -1,31 +1,29 @@
 // Nightly batch pipeline orchestrator.
 //
-// Faithfully reproduces the 60-company nightly batch pattern:
+// 番頭は freee に直接つながない。エージェントが freee 公式 MCP
+// (https://mcp.freee.co.jp/mcp) で各顧問先の取引を取り、その一覧を
+// ここへ渡す。パイプラインは渡された取引を仕分けるだけで、外部への
+// 通信も freee への書き込みもしない。
 //
-//   [21:00] Anthropic Routine → "今日の N 社 自動仕訳 batch を実行して"
-//   [21:00] list_companies() → N company IDs
-//   [21:01] Per company (concurrency-limited parallel):
-//           fetch_unprocessed → exclusion → classify → confidence route → (register)
-//   [21:50] Summary → Slack DM
+//   エージェント: 公式 MCP で事業所一覧 → 事業所ごとに取引と取引先を取得
+//   番頭:        exclusion → memory recall → classify → confidence route → 集計
 //
 // Key design decisions:
 //
-//   1. Concurrency limit (default 3) — freee API rate limit = 3600 req/h (= 60/min).
-//      With ~10 deals/company × ~2 API calls/deal, 3 concurrent companies stays safe.
+//   1. One company failure doesn't kill the run. Error is captured in
+//      CompanyBatchResult, pipeline continues.
 //
-//   2. Promise.allSettled per batch — one company failure doesn't kill the run.
-//      Error is captured in CompanyBatchResult, pipeline continues.
-//
-//   3. Memo extraction fallback chain — freee /deals list API quirk:
+//   2. Memo extraction fallback chain — freee /deals list API quirk:
 //      memo || description || details[0].description || ref_number || ''
 //
-//   4. Partner detection — fetches existing partners per company, checks if
-//      deal.partner_name is in master. New partners → human_review.
+//   3. Partner detection — when known_partners is passed, a deal whose
+//      partner_name is not in the list → human_review. When it is omitted
+//      the check is skipped and reported as partner_check: 'skipped'.
 //
-//   5. Dry-run by default — Phase 1.A doesn't write back to freee.
-//      Write-back (freee.register_journal) deferred to Phase 1.B.
+//   4. Read-only — the result says what WOULD be registered. Writing back
+//      to freee is the agent's job (via the official MCP), after review.
 
-import { FreeeConnector, FreeeCompany, FreeeDeal } from '../connectors/freee.js';
+import { DealInput, NightlyCompanyInput, extractDealMemo } from '../freee/types.js';
 import { TwoStageClassifier } from '../classifier/two-stage-classifier.js';
 import { TwoStageResult } from '../classifier/two-stage-classifier.js';
 import { ExclusionChecker } from '../exclusion/exclusion-checker.js';
@@ -43,35 +41,15 @@ import {
 // ============================================================
 
 export interface NightlyPipelineConfig {
-  /** Always true in Phase 1.A — write-back pending Phase 1.B */
-  dry_run: boolean;
-
-  /** Max companies processed in parallel. Default: 3 (freee rate limit safe) */
-  concurrency: number;
-
-  /** Max deals fetched per company. Default: 100 */
-  deals_per_company: number;
-
-  /** Override: only process these company IDs (default: all accessible) */
+  /** Override: only process these company IDs out of the ones passed in */
   company_ids?: number[];
-
-  /** Optional date range filter (YYYY-MM-DD) */
-  period_start?: string;
-  period_end?: string;
 }
-
-const DEFAULT_CONFIG: NightlyPipelineConfig = {
-  dry_run: true,
-  concurrency: 3,
-  deals_per_company: 100,
-};
 
 // ============================================================
 // Pipeline
 // ============================================================
 
 export class NightlyPipeline {
-  private connector: FreeeConnector;
   private classifier: TwoStageClassifier;
   private exclusion: ExclusionChecker;
   private router: ConfidenceRouter;
@@ -79,92 +57,59 @@ export class NightlyPipeline {
   private config: NightlyPipelineConfig;
 
   constructor(
-    connector: FreeeConnector,
     classifier: TwoStageClassifier,
     exclusion: ExclusionChecker,
     config: Partial<NightlyPipelineConfig> = {},
     memory?: CockpitMemory,
   ) {
-    this.connector = connector;
     this.classifier = classifier;
     this.exclusion = exclusion;
     this.router = new ConfidenceRouter();
     this.memory = memory || null;
-    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.config = { ...config };
   }
 
   /**
-   * Run the full Full nightly batch.
+   * Run the nightly batch over deals the agent already fetched.
    *
    * Pipeline:
-   *   1. List all accessible companies (or use override list)
-   *   2. For each company (concurrency-limited parallel):
-   *      a. Fetch unprocessed deals (status = 'unsettled')
-   *      b. Fetch existing partners (for new-partner detection)
-   *      c. For each deal: exclusion → classify → route
-   *      d. Aggregate per-company results
+   *   1. Take the companies passed in (optionally narrowed by company_ids)
+   *   2. For each company, for each deal: exclusion → memory → classify → route
    *   3. Aggregate all company results
    *   4. Generate Batch summary (Slack-ready format)
    */
-  async run(): Promise<NightlyRunResult> {
+  async run(input: NightlyCompanyInput[]): Promise<NightlyRunResult> {
     const startedAt = new Date().toISOString();
 
     // ── Step 1: Determine target companies ──────────────────────
 
-    let companies: FreeeCompany[];
+    const only = this.config.company_ids && this.config.company_ids.length > 0
+      ? new Set(this.config.company_ids)
+      : null;
+    const companies = only ? input.filter(c => only.has(c.company_id)) : input;
 
-    if (this.config.company_ids && this.config.company_ids.length > 0) {
-      // Explicit company list provided — create minimal objects
-      companies = this.config.company_ids.map(id => ({
-        id,
-        display_name: `Company ${id}`,
-        tax_at_source_calc_type: 0,
-        contact_name: '',
-      }));
-    } else {
-      // Discover all accessible companies from the token
-      try {
-        companies = await this.connector.listCompanies();
-      } catch (err: any) {
-        // Fallback: use default company from secrets (= single-company mode)
-        companies = [{
-          id: this.connector.companyId,
-          display_name: this.connector.companyName || `Company ${this.connector.companyId}`,
-          tax_at_source_calc_type: 0,
-          contact_name: '',
-        }];
-      }
-    }
-
-    // ── Step 2: Process companies with concurrency control ──────
+    // ── Step 2: Process companies ───────────────────────────────
 
     const companyResults: CompanyBatchResult[] = [];
-    const batches = chunkArray(companies, this.config.concurrency);
 
-    for (const batch of batches) {
-      const settled = await Promise.allSettled(
-        batch.map(company => this.processCompany(company))
-      );
-
-      for (let i = 0; i < settled.length; i++) {
-        const result = settled[i];
-        if (result.status === 'fulfilled') {
-          companyResults.push(result.value);
-        } else {
-          // Entire company processing failed — capture error, continue
-          companyResults.push({
-            company_id: batch[i].id,
-            company_name: batch[i].display_name,
-            total_deals: 0,
-            processing_time_ms: 0,
-            ok: false,
-            error: result.reason?.message || String(result.reason),
-            summary: emptySummary(),
-            confidence_breakdown: { high: 0, medium: 0, low: 0, none: 0 },
-            review_queue: [],
-            sample: [],
-          });
-        }
+    for (const company of companies) {
+      try {
+        companyResults.push(await this.processCompany(company));
+      } catch (err: any) {
+        // Entire company processing failed — capture error, continue
+        companyResults.push({
+          company_id: company.company_id,
+          company_name: company.company_name || `Company ${company.company_id}`,
+          total_deals: 0,
+          processing_time_ms: 0,
+          ok: false,
+          error: err?.message || String(err),
+          partner_check: 'skipped',
+          summary: emptySummary(),
+          confidence_breakdown: { high: 0, medium: 0, low: 0, none: 0 },
+          review_queue: [],
+          sample: [],
+        });
       }
     }
 
@@ -178,7 +123,7 @@ export class NightlyPipeline {
 
     const memoryStats = this.memory?.getStats() || null;
     const slackSummary = buildSlackSummary(
-      companyResults, aggregate, startedAt, finishedAt, this.config.dry_run, memoryStats
+      companyResults, aggregate, startedAt, finishedAt, memoryStats
     );
 
     // ── Assemble final result ──────────────────────────────────
@@ -188,7 +133,7 @@ export class NightlyPipeline {
 
     return {
       ok: companyResults.some(c => c.ok), // OK if at least one company succeeded
-      dry_run: this.config.dry_run,
+      dry_run: true,
       started_at: startedAt,
       finished_at: finishedAt,
       total_companies: companies.length,
@@ -204,9 +149,7 @@ export class NightlyPipeline {
       },
       exclusion_version: this.exclusion.getVersion(),
       slack_summary: slackSummary,
-      note: this.config.dry_run
-        ? 'Phase 1.A dry-run — write-back to freee pending Phase 1.B.'
-        : 'Live mode — transactions registered to freee.',
+      note: '番頭は freee に書き込みません。auto_register は「登録してよい」という判定です。登録は確認のうえ freee 公式 MCP で行ってください。',
     };
   }
 
@@ -214,40 +157,32 @@ export class NightlyPipeline {
   // Per-company processing
   // ============================================================
 
-  private async processCompany(company: FreeeCompany): Promise<CompanyBatchResult> {
+  private async processCompany(company: NightlyCompanyInput): Promise<CompanyBatchResult> {
     const t0 = Date.now();
-    const companyId = company.id;
+    const companyId = company.company_id;
 
-    // Fetch unprocessed deals (Step 3: status='unsettled' filter)
-    const deals = await this.connector.listDeals({
-      company_id: companyId,
-      status: 'unsettled',
-      start_issue_date: this.config.period_start,
-      end_issue_date: this.config.period_end,
-      limit: this.config.deals_per_company,
-    });
-
-    // Fetch existing partners for new-partner detection
-    // (Best-effort: if this fails, treat all partners as existing = safer)
-    let knownPartners: Set<string>;
-    try {
-      const partners = await this.connector.listPartners({
-        company_id: companyId,
-        limit: 500,
-      });
-      knownPartners = new Set(partners.map(p => p.name));
-    } catch {
-      knownPartners = new Set();
+    if (!Number.isFinite(companyId)) {
+      throw new Error('company_id is required for each company');
     }
+    if (!Array.isArray(company.deals)) {
+      throw new Error(`company ${companyId}: deals must be an array`);
+    }
+    const deals = company.deals;
+
+    // 取引先マスタが渡されたときだけ、新規取引先の判定をする
+    const knownPartners: Set<string> | null = Array.isArray(company.known_partners)
+      ? new Set(company.known_partners)
+      : null;
 
     // Process each deal through the pipeline
     const processed: ProcessedTransaction[] = [];
     const summary = emptySummary();
     const confidence = { high: 0, medium: 0, low: 0, none: 0 };
 
-    for (const deal of deals) {
+    for (let i = 0; i < deals.length; i++) {
+      const deal = deals[i];
       try {
-        const pt = await this.processDeal(deal, companyId, knownPartners);
+        const pt = await this.processDeal(deal, i, companyId, knownPartners);
         processed.push(pt);
 
         // Update summary counters
@@ -279,7 +214,7 @@ export class NightlyPipeline {
       } catch (err: any) {
         summary.errors++;
         processed.push(
-          makeErrorTransaction(deal, companyId, err?.message || String(err))
+          makeErrorTransaction(deal, i, companyId, err?.message || String(err))
         );
       }
     }
@@ -300,10 +235,11 @@ export class NightlyPipeline {
 
     return {
       company_id: companyId,
-      company_name: company.display_name,
+      company_name: company.company_name || `Company ${companyId}`,
       total_deals: deals.length,
       processing_time_ms: Date.now() - t0,
       ok: summary.errors === 0,
+      partner_check: knownPartners ? 'checked' : 'skipped',
       summary,
       confidence_breakdown: confidence,
       review_queue: reviewQueue,
@@ -316,16 +252,29 @@ export class NightlyPipeline {
   // ============================================================
 
   private async processDeal(
-    deal: FreeeDeal,
+    raw: DealInput,
+    index: number,
     companyId: number,
-    knownPartners: Set<string>,
+    knownPartners: Set<string> | null,
   ): Promise<ProcessedTransaction> {
+    if (!raw || typeof raw !== 'object') {
+      throw new Error('deal must be an object');
+    }
+    if (typeof raw.amount !== 'number' || !Number.isFinite(raw.amount)) {
+      throw new Error('deal.amount must be a number');
+    }
+    if (typeof raw.issue_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.issue_date)) {
+      throw new Error('deal.issue_date must be YYYY-MM-DD');
+    }
+
     // Extract memo (freee API quirk: details[0].description is the real memo)
-    const memo = deal.memo
-      || deal.description
-      || (deal.details?.[0]?.description)
-      || deal.ref_number
-      || '';
+    const memo = extractDealMemo(raw);
+    const deal = {
+      id: raw.id ?? index,
+      amount: raw.amount,
+      issue_date: raw.issue_date,
+      partner_name: raw.partner_name || undefined,
+    };
 
     const tx: Transaction = {
       amount: deal.amount,
@@ -334,6 +283,13 @@ export class NightlyPipeline {
       partner_name: deal.partner_name,
       company_id: companyId,
     };
+
+    // 取引先マスタが渡されていて、そこに無い取引先だけを新規として扱う
+    const isNewPartner = Boolean(
+      knownPartners
+      && deal.partner_name && deal.partner_name.trim() !== ''
+      && !knownPartners.has(deal.partner_name)
+    );
 
     // ── Stage 0: Exclusion check ──
 
@@ -372,10 +328,6 @@ export class NightlyPipeline {
 
       if (recall.found && recall.source === 'correction' && recall.correction) {
         // Correction hit — use corrected category, always high confidence
-        const isNewPartner = Boolean(
-          deal.partner_name && deal.partner_name.trim() !== ''
-          && !knownPartners.has(deal.partner_name)
-        );
         const routing = this.router.route(
           { excluded: false },
           {
@@ -411,10 +363,6 @@ export class NightlyPipeline {
 
       if (recall.found && recall.source === 'pattern' && recall.pattern) {
         // Pattern hit — use remembered classification
-        const isNewPartner = Boolean(
-          deal.partner_name && deal.partner_name.trim() !== ''
-          && !knownPartners.has(deal.partner_name)
-        );
         const routing = this.router.route(
           { excluded: false },
           {
@@ -457,13 +405,6 @@ export class NightlyPipeline {
     // ── Stage 1 + 2: Two-stage classification (memory miss) ──
 
     const cls: TwoStageResult = await this.classifier.classify(tx);
-
-    // ── New partner detection ──
-
-    const isNewPartner = Boolean(
-      deal.partner_name && deal.partner_name.trim() !== ''
-      && !knownPartners.has(deal.partner_name)
-    );
 
     // ── Confidence routing ──
 
@@ -560,7 +501,6 @@ function buildSlackSummary(
   aggregate: ReturnType<typeof emptySummary>,
   startedAt: string,
   finishedAt: string,
-  dryRun: boolean,
   memoryStats?: { pattern_hits: number; correction_hits: number; cache_misses: number } | null,
 ): string {
   const totalDeals = companies.reduce((s, c) => s + c.total_deals, 0);
@@ -593,8 +533,11 @@ function buildSlackSummary(
     }
   }
 
-  if (dryRun) {
-    lines.push('- [DRY RUN] freee への書き込みは行っていません');
+  lines.push('- freee への書き込みは行っていません（登録は確認のうえ freee 公式 MCP で）');
+
+  const skipped = companies.filter(c => c.ok && c.partner_check === 'skipped').length;
+  if (skipped > 0) {
+    lines.push(`- 新規取引先の判定: ${skipped} 社は取引先マスタ未指定のため未実施`);
   }
 
   // Report failed companies
@@ -609,17 +552,19 @@ function buildSlackSummary(
 }
 
 function makeErrorTransaction(
-  deal: FreeeDeal,
+  deal: DealInput,
+  index: number,
   companyId: number,
   error: string,
 ): ProcessedTransaction {
+  const d: Partial<DealInput> = deal && typeof deal === 'object' ? deal : {};
   return {
-    deal_id: deal.id,
+    deal_id: d.id ?? index,
     company_id: companyId,
-    issue_date: deal.issue_date,
-    amount: deal.amount,
-    memo: deal.memo || deal.description || '',
-    partner_name: deal.partner_name,
+    issue_date: typeof d.issue_date === 'string' ? d.issue_date : '',
+    amount: typeof d.amount === 'number' ? d.amount : 0,
+    memo: extractDealMemo(d as DealInput),
+    partner_name: d.partner_name || undefined,
     excluded: false,
     classified: false,
     confidence: 'none',
@@ -629,12 +574,4 @@ function makeErrorTransaction(
       flags: [],
     },
   };
-}
-
-function chunkArray<T>(arr: T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < arr.length; i += size) {
-    chunks.push(arr.slice(i, i + size));
-  }
-  return chunks;
 }
